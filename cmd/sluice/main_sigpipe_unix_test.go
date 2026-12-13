@@ -45,7 +45,8 @@ func closedPipeWriter(t *testing.T) *os.File {
 	return writer
 }
 
-func runDownstreamHelper(t *testing.T, args, stdin string, stdout, stderr *os.File) syscall.WaitStatus {
+// extra files become descriptors 3 and up in the child.
+func runDownstreamHelper(t *testing.T, args, stdin string, stdout, stderr *os.File, extra ...*os.File) syscall.WaitStatus {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestDownstreamHelperProcess$")
 	// GORACE avoids the ~1s sleep a race-enabled binary adds at exit.
@@ -53,6 +54,7 @@ func runDownstreamHelper(t *testing.T, args, stdin string, stdout, stderr *os.Fi
 	cmd.Stdin = strings.NewReader(stdin)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
+	cmd.ExtraFiles = extra
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}

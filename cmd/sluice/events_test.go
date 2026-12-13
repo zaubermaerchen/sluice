@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -77,25 +76,43 @@ func TestParseEventsFD(t *testing.T) {
 	}
 }
 
-func TestParseEventsFDUsesNativeUintptrRange(t *testing.T) {
-	maxUintptr := ^uintptr(0)
-	maxInt := uintptr(^uint(0) >> 1)
-	for _, want := range []uintptr{maxInt + 1, maxUintptr} {
-		value := strconv.FormatUint(uint64(want), 10)
+// N above the Unix 32-bit descriptor range is rejected at parse level so that
+// every OS, including Windows, fails before stdin is read (SPEC §6.2, Q-3).
+func TestParseEventsFDRejectsAboveInt32Max(t *testing.T) {
+	if got, err := parseEventsFD("2147483647"); err != nil || got != 2147483647 {
+		t.Fatalf("parseEventsFD(2147483647) = %d, %v; want 2147483647, nil", got, err)
+	}
+	for _, value := range []string{"2147483648", "4294967296", "18446744073709551615", "184467440737095516150"} {
 		t.Run(value, func(t *testing.T) {
-			got, err := parseEventsFD(value)
-			if err != nil {
-				t.Fatalf("parseEventsFD(%q) returned error: %v", value, err)
-			}
-			if uint64(got) != uint64(want) {
-				t.Fatalf("parseEventsFD(%q) = %d, want %d", value, got, want)
+			_, err := parseEventsFD(value)
+			if err == nil {
+				t.Fatalf("parseEventsFD(%q) unexpectedly succeeded", value)
 			}
 		})
 	}
+}
 
-	value := strconv.FormatUint(uint64(maxUintptr), 10) + "0"
-	if _, err := parseEventsFD(value); err == nil {
-		t.Fatalf("parseEventsFD(%q) unexpectedly succeeded", value)
+func TestRunEventsFDAboveMaximumExitsTwoBeforeReading(t *testing.T) {
+	for _, value := range []string{"2147483648", "+2147483648", "4294967299"} {
+		t.Run(value, func(t *testing.T) {
+			stdin := &trackingReader{}
+			var stdout, stderr bytes.Buffer
+			status := runWithIO(stdin, &stdout, &stderr, []string{
+				"--events-fd", value, "--open", "duration:1h", "--close", "duration:1h", "open",
+			})
+			if status != 2 {
+				t.Fatalf("run status = %d, want 2; stderr = %q", status, stderr.String())
+			}
+			if stdin.read {
+				t.Fatal("startup validation read stdin")
+			}
+			if stdout.Len() != 0 {
+				t.Fatalf("stdout = %q, want empty", stdout.String())
+			}
+			if !strings.Contains(stderr.String(), "2147483647") {
+				t.Fatalf("stderr = %q, want the maximum in the diagnostic", stderr.String())
+			}
+		})
 	}
 }
 
@@ -549,49 +566,37 @@ func (reader releaseErrorReader) Read([]byte) (int, error) {
 	return 0, reader.err
 }
 
-type overlapDiagnosticWriter struct {
-	active       int32
+// stalledDiagnostics blocks its first write until released, then records every
+// write. Writes are not serialized: the warning and a primary diagnostic are
+// independent single writes (SPEC §10.2).
+type stalledDiagnostics struct {
 	firstStarted chan struct{}
 	releaseCh    chan struct{}
-	overlap      chan struct{}
 	firstOnce    sync.Once
-	overlapOnce  sync.Once
 	mu           sync.Mutex
 	data         bytes.Buffer
 	written      chan struct{}
-	finished     chan struct{}
-	finishedOnce sync.Once
 }
 
-func newOverlapDiagnosticWriter() *overlapDiagnosticWriter {
-	return &overlapDiagnosticWriter{
+func newStalledDiagnostics() *stalledDiagnostics {
+	return &stalledDiagnostics{
 		firstStarted: make(chan struct{}),
 		releaseCh:    make(chan struct{}),
-		overlap:      make(chan struct{}),
 		written:      make(chan struct{}, 4),
-		finished:     make(chan struct{}),
 	}
 }
 
-func (writer *overlapDiagnosticWriter) Write(p []byte) (int, error) {
-	defer func() {
-		writer.written <- struct{}{}
-		writer.finishedOnce.Do(func() { close(writer.finished) })
-	}()
-	if atomic.AddInt32(&writer.active, 1) > 1 {
-		writer.overlapOnce.Do(func() { close(writer.overlap) })
-	}
-	defer atomic.AddInt32(&writer.active, -1)
-	writer.firstOnce.Do(func() {
-		close(writer.firstStarted)
-		<-writer.releaseCh
-	})
+func (writer *stalledDiagnostics) Write(p []byte) (int, error) {
+	writer.firstOnce.Do(func() { close(writer.firstStarted) })
+	<-writer.releaseCh
 	writer.mu.Lock()
-	defer writer.mu.Unlock()
-	return writer.data.Write(p)
+	n, err := writer.data.Write(p)
+	writer.mu.Unlock()
+	writer.written <- struct{}{}
+	return n, err
 }
 
-func (writer *overlapDiagnosticWriter) release() {
+func (writer *stalledDiagnostics) release() {
 	select {
 	case <-writer.releaseCh:
 	default:
@@ -599,39 +604,28 @@ func (writer *overlapDiagnosticWriter) release() {
 	}
 }
 
-func (writer *overlapDiagnosticWriter) String() string {
+func (writer *stalledDiagnostics) String() string {
 	writer.mu.Lock()
 	defer writer.mu.Unlock()
 	return writer.data.String()
 }
 
+// A stalled stderr holds both the one-time events warning and any primary
+// diagnostic. Neither delays the exit status beyond the diagnostic bound.
 func TestRunEventsFDStalledWarningDoesNotDelayExit(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		err    error
 		status int
+		writes int
 	}{
-		{name: "EOF", err: io.EOF, status: 0},
-		{name: "primary I/O error", err: errors.New("copy failed"), status: 1},
+		{name: "EOF", err: io.EOF, status: 0, writes: 1},
+		{name: "primary I/O error", err: errors.New("copy failed"), status: 1, writes: 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			events := newTestEventSink(t)
-			diagnostics := newOverlapDiagnosticWriter()
-			done := make(chan int, 1)
-			exited := make(chan struct{})
-			t.Cleanup(func() {
-				diagnostics.release()
-				select {
-				case <-exited:
-				case <-time.After(time.Second):
-					t.Error("run goroutine did not finish during cleanup")
-				}
-				select {
-				case <-diagnostics.finished:
-				case <-time.After(time.Second):
-					t.Error("warning goroutine did not finish during cleanup")
-				}
-			})
+			diagnostics := newStalledDiagnostics()
+			t.Cleanup(diagnostics.release)
 			ready := make(chan struct{})
 			close(ready)
 			calls := 0
@@ -644,146 +638,59 @@ func TestRunEventsFDStalledWarningDoesNotDelayExit(t *testing.T) {
 				}
 				return armedEvent{ch: make(chan struct{}), stop: func() {}}, nil
 			}
-			started := time.Now()
-			go func() {
-				defer close(exited)
-				done <- runStateMachineWithArmer(releaseErrorReader{
+			status := runWithin(t, func() int {
+				return runStateMachineWithArmer(releaseErrorReader{
 					release: diagnostics.firstStarted, err: test.err,
 				}, io.Discard, diagnostics, config{
 					mode: modeBlock, initial: stateClosed,
 					open: event{kind: eventDuration}, close: event{kind: eventDuration},
 					eventsFD: events.fd, eventsFDSet: true,
 				}, arm)
-			}()
-			select {
-			case status := <-done:
-				if status != test.status {
-					t.Fatalf("run status = %d, want %d", status, test.status)
-				}
-				if test.status == 1 && time.Since(started) < 100*time.Millisecond {
-					t.Fatal("primary exit skipped the warning contention grace period")
-				}
-			case <-time.After(time.Second):
-				t.Fatal("run waited for stalled event warning")
+			})
+			if status != test.status {
+				t.Fatalf("run status = %d, want %d", status, test.status)
 			}
 			diagnostics.release()
-			select {
-			case <-diagnostics.written:
-			case <-time.After(time.Second):
-				t.Fatal("released warning did not finish")
+			for i := 0; i < test.writes; i++ {
+				select {
+				case <-diagnostics.written:
+				case <-time.After(failureDeadline):
+					t.Fatalf("released diagnostic %d of %d was not written", i+1, test.writes)
+				}
 			}
-			select {
-			case <-diagnostics.overlap:
-				t.Fatal("event warning and primary diagnostic overlapped")
-			default:
+			text := diagnostics.String()
+			if got := strings.Count(text, "events disabled:"); got != 1 {
+				t.Fatalf("diagnostics = %q, want one event warning", text)
 			}
-			if text := diagnostics.String(); strings.Count(text, "events disabled:") != 1 || strings.Contains(text, "I/O error:") {
-				t.Fatalf("diagnostics = %q, want only one event warning", text)
+			if got := strings.Contains(text, "I/O error: copy failed\n"); got != (test.status == 1) {
+				t.Fatalf("diagnostics = %q, primary diagnostic present = %v, want %v", text, got, test.status == 1)
 			}
 		})
 	}
 }
 
-func TestRunEventsFDPrimaryDiagnosticRemainsSynchronous(t *testing.T) {
+// The primary diagnostic goes through the same bound as every other
+// diagnostic, even while the events warning is in progress.
+func TestRunEventsFDPrimaryDiagnosticIsBounded(t *testing.T) {
 	events := newTestEventSink(t)
-	diagnostics := newOverlapDiagnosticWriter()
-	done := make(chan int, 1)
-	exited := make(chan struct{})
-	t.Cleanup(func() {
-		diagnostics.release()
-		select {
-		case <-exited:
-		case <-time.After(time.Second):
-			t.Error("run goroutine did not finish during cleanup")
-		}
-	})
-	go func() {
-		defer close(exited)
-		done <- runWithIO(errorReader{err: errors.New("copy failed")}, io.Discard, diagnostics, []string{
+	diagnostics := newStalledDiagnostics()
+	t.Cleanup(diagnostics.release)
+	status := runWithin(t, func() int {
+		return runWithIO(errorReader{err: errors.New("copy failed")}, io.Discard, diagnostics, []string{
 			"--events-fd=" + formatEventFD(events.fd),
 			"--open", "duration:1h", "--close", "duration:1h", "open",
 		})
-	}()
-	select {
-	case <-diagnostics.firstStarted:
-	case <-time.After(time.Second):
-		t.Fatal("primary diagnostic did not start")
-	}
-	select {
-	case <-done:
-		t.Fatal("run did not wait for ordinary primary diagnostic")
-	case <-time.After(100 * time.Millisecond):
+	})
+	if status != 1 {
+		t.Fatalf("run status = %d, want 1", status)
 	}
 	diagnostics.release()
 	select {
-	case status := <-done:
-		if status != 1 {
-			t.Fatalf("run status = %d, want 1", status)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("run did not finish after primary diagnostic")
+	case <-diagnostics.written:
+	case <-time.After(failureDeadline):
+		t.Fatal("primary diagnostic was not written once stderr was released")
 	}
 	if text := diagnostics.String(); text != "sluice: I/O error: copy failed\n" {
-		t.Fatalf("diagnostics = %q, want one synchronous primary diagnostic", text)
-	}
-}
-
-func TestPrimaryDiagnosticSurvivesBriefWarningContention(t *testing.T) {
-	sink := newOverlapDiagnosticWriter()
-	diagnostics := newDiagnosticWriter(sink)
-	reportEventFailure(diagnostics, errors.New("consumer closed"))
-	select {
-	case <-sink.firstStarted:
-	case <-time.After(time.Second):
-		t.Fatal("warning did not start")
-	}
-	done := make(chan struct{})
-	t.Cleanup(func() {
-		sink.release()
-		select {
-		case <-done:
-		case <-time.After(time.Second):
-			t.Error("primary reporter did not finish")
-		}
-		select {
-		case <-sink.finished:
-		case <-time.After(time.Second):
-			t.Error("warning did not finish")
-		}
-	})
-	go func() {
-		reportPrimaryFailure(diagnostics, "sluice: I/O error: copy failed\n")
-		close(done)
-	}()
-	select {
-	case <-done:
-		t.Fatal("primary diagnostic was discarded during a brief warning")
-	case <-time.After(10 * time.Millisecond):
-	}
-	sink.release()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("primary diagnostic did not follow completed warning")
-	}
-	if got, want := sink.String(), "sluice: events disabled: consumer closed\nsluice: I/O error: copy failed\n"; got != want {
-		t.Fatalf("diagnostics = %q, want %q", got, want)
-	}
-	select {
-	case <-sink.overlap:
-		t.Fatal("warning and primary diagnostic overlapped")
-	default:
-	}
-}
-
-func TestWarningCompletionWinsExpiredGrace(t *testing.T) {
-	done := make(chan struct{})
-	close(done)
-	for i := 0; i < 1000; i++ {
-		expired := make(chan time.Time, 1)
-		expired <- time.Time{}
-		if !waitEventWarning(done, expired) {
-			t.Fatal("completed warning lost to an already-ready grace timer")
-		}
+		t.Fatalf("diagnostics = %q, want the primary diagnostic as one line", text)
 	}
 }

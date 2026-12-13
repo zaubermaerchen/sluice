@@ -117,7 +117,10 @@ func runWithIO(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
 		fmt.Fprintln(fs.Output(), "  block: do not read stdin while closed; propagates backpressure upstream")
 		fmt.Fprintln(fs.Output(), "  discard: read and discard stdin while closed")
 		fmt.Fprintln(fs.Output(), "Lifecycle events:")
-		fmt.Fprintln(fs.Output(), "  --events-fd N writes committed stream transitions as JSONL; N must be at least 3")
+		fmt.Fprintln(fs.Output(), "  --events-fd N writes committed stream transitions as JSONL; N must be 3 to 2147483647")
+		fmt.Fprintln(fs.Output(), "Diagnostics:")
+		fmt.Fprintln(fs.Output(), "  each diagnostic is one write to stderr that sluice waits for at most 200ms,")
+		fmt.Fprintln(fs.Output(), "  so a closed or stalled stderr does not change the exit status")
 		fmt.Fprintln(fs.Output(), "Examples:")
 		fmt.Fprintln(fs.Output(), "  sluice --open signal:USR1 --close signal:USR2 closed")
 		fmt.Fprintln(fs.Output(), "  sluice --open signal:USR1 --close signal:USR1 closed")
@@ -145,14 +148,14 @@ func runWithIO(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
 		if err == flag.ErrHelp {
 			return printHelp()
 		}
-		fmt.Fprintf(stderr, "sluice: %s\nTry 'sluice --help' for more information.\n", longOptionDiagnostic(err.Error()))
+		writeDiagnostic(stderr, "sluice: %s\nTry 'sluice --help' for more information.\n", longOptionDiagnostic(err.Error()))
 		return 2
 	}
 
 	for _, arg := range fs.Args()[min(1, len(fs.Args())):] {
 		if len(arg) > 1 && strings.HasPrefix(arg, "-") {
 			name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
-			fmt.Fprintf(stderr, "sluice: argument order: option --%s must precede the initial state\n", name)
+			writeDiagnostic(stderr, "sluice: argument order: option --%s must precede the initial state\n", name)
 			return 2
 		}
 	}
@@ -167,14 +170,14 @@ func runWithIO(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
 	})
 	if describeSpecified {
 		if !*showDescription || len(args) != 1 || len(fs.Args()) != 0 {
-			fmt.Fprintln(stderr, "sluice: --describe must be used alone and set to true")
+			writeDiagnostic(stderr, "sluice: --describe must be used alone and set to true\n")
 			return 2
 		}
 		return metaOutputStatus(stderr, "description", printDescription(stdout))
 	}
 	if versionSpecified {
 		if !*showVersion || len(args) != 1 || len(fs.Args()) != 0 {
-			fmt.Fprintln(stderr, "sluice: --version must be used alone and set to true")
+			writeDiagnostic(stderr, "sluice: --version must be used alone and set to true\n")
 			return 2
 		}
 		_, err := fmt.Fprintf(stdout, "sluice %s\n", currentVersion())
@@ -183,7 +186,7 @@ func runWithIO(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
 
 	cfg, err := parseConfigWithEventsFD(modeValue, openValue, closeValue, eventsFDValue, fs.Args())
 	if err != nil {
-		fmt.Fprintf(stderr, "sluice: %v\n", err)
+		writeDiagnostic(stderr, "sluice: %v\n", err)
 		return 2
 	}
 	return runStateMachine(stdin, stdout, stderr, cfg)
@@ -196,7 +199,7 @@ func metaOutputStatus(stderr io.Writer, what string, err error) int {
 	if err == nil || isDownstreamDisconnect(err) {
 		return 0
 	}
-	fmt.Fprintf(stderr, "sluice: cannot write %s: %v\n", what, err)
+	writeDiagnostic(stderr, "sluice: cannot write %s: %v\n", what, err)
 	return 1
 }
 
@@ -273,6 +276,8 @@ func parseConfigWithEventsFD(modeValue, openValue, closeValue, eventsFDValue sin
 	return cfg, nil
 }
 
+const maxEventsFD = 1<<31 - 1
+
 func parseEventsFD(value string) (uintptr, error) {
 	parsedValue := strings.TrimPrefix(value, "+")
 	fd, err := strconv.ParseUint(parsedValue, 10, strconv.IntSize)
@@ -281,6 +286,11 @@ func parseEventsFD(value string) (uintptr, error) {
 	}
 	if fd < 3 {
 		return 0, errors.New("--events-fd must be at least 3")
+	}
+	// The same limit on every OS: Unix descriptors are signed 32-bit values, and
+	// checking it here keeps Windows from failing later (SPEC §6.2, Q-3).
+	if fd > maxEventsFD {
+		return 0, fmt.Errorf("--events-fd must be at most %d", maxEventsFD)
 	}
 	return uintptr(fd), nil
 }
@@ -468,9 +478,6 @@ func runStateMachine(stdin io.Reader, stdout, stderr io.Writer, cfg config) int 
 }
 
 func runStateMachineWithArmer(stdin io.Reader, stdout, stderr io.Writer, cfg config, arm func(event) (armedEvent, error)) int {
-	if cfg.eventsFDSet {
-		stderr = newDiagnosticWriter(stderr)
-	}
 	stream := newStream(stdin, stdout, cfg.mode)
 	state := cfg.initial
 	var emitter *eventEmitter
@@ -478,7 +485,7 @@ func runStateMachineWithArmer(stdin io.Reader, stdout, stderr io.Writer, cfg con
 		var emitterErr error
 		emitter, emitterErr = newEventEmitterChecked(cfg.eventsFD, stderr, time.Now)
 		if emitterErr != nil {
-			fmt.Fprintf(stderr, "sluice: %v\n", emitterErr)
+			writeDiagnostic(stderr, "sluice: %v\n", emitterErr)
 			return 2
 		}
 		defer emitter.close()
@@ -491,7 +498,7 @@ func runStateMachineWithArmer(stdin io.Reader, stdout, stderr io.Writer, cfg con
 
 	armed, err := arm(eventForState(cfg, state))
 	if err != nil {
-		fmt.Fprintf(stderr, "sluice: cannot arm event: %v\n", err)
+		writeDiagnostic(stderr, "sluice: cannot arm event: %v\n", err)
 		return 1
 	}
 	defer func() {
@@ -509,7 +516,7 @@ func runStateMachineWithArmer(stdin io.Reader, stdout, stderr io.Writer, cfg con
 		}
 		next, armErr := arm(eventForState(cfg, nextState))
 		if armErr != nil {
-			fmt.Fprintf(stderr, "sluice: cannot arm event: %v\n", armErr)
+			writeDiagnostic(stderr, "sluice: cannot arm event: %v\n", armErr)
 			return 1
 		}
 		armed.stop()
@@ -535,7 +542,7 @@ func runStateMachineWithArmer(stdin io.Reader, stdout, stderr io.Writer, cfg con
 				if isStdoutDisconnect(err) {
 					return 0
 				}
-				reportPrimaryFailure(stderr, "sluice: I/O error: %v\n", err)
+				writeDiagnostic(stderr, "sluice: I/O error: %v\n", err)
 				return 1
 			}
 			return 0
@@ -551,7 +558,7 @@ func runStateMachineWithArmer(stdin io.Reader, stdout, stderr io.Writer, cfg con
 			}
 			next, armErr := arm(eventForState(cfg, nextState))
 			if armErr != nil {
-				reportPrimaryFailure(stderr, "sluice: cannot arm event: %v\n", armErr)
+				writeDiagnostic(stderr, "sluice: cannot arm event: %v\n", armErr)
 				return 1
 			}
 			armed.stop()

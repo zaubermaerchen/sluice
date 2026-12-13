@@ -47,10 +47,7 @@ func TestRun_DescribeDurationAndEventRateCautionsMatchREADME(t *testing.T) {
 			"asynchronously attempts one stderr warning",
 			"process exit does not wait for the warning to finish",
 			"Delivery before process termination is not guaranteed",
-			"sluice waits up to 100ms for the warning to finish",
-			"the primary diagnostic is omitted so the process can exit with its original status",
-			"This 100ms bounds only warning contention, not the primary diagnostic write itself",
-			"Ordinary primary diagnostics remain synchronous",
+			"Primary diagnostics are written independently of the warning, with the same 200ms bound as every other diagnostic",
 			"if the descriptor cannot accept an event, the existing write-failure behavior disables further event output",
 		}},
 	} {
@@ -151,6 +148,7 @@ func TestRun_DescribeEmitsFixedJSONWithoutRuntimeProcessing(t *testing.T) {
 		"stream_semantics",
 		"state_machine",
 		"side_effects",
+		"capabilities",
 	}
 	if len(document) != len(wantFields) {
 		t.Fatalf("top-level field count = %d, want %d: %#v", len(document), len(wantFields), document)
@@ -549,6 +547,80 @@ func TestRun_DescribeCLIContractMatchesREADME(t *testing.T) {
 	for _, constraint := range document.CLISchema.Constraints[1:] {
 		if !strings.Contains(text, constraint) {
 			t.Errorf("README missing CLI contract %q", constraint)
+		}
+	}
+}
+
+// describeOutput returns the exact bytes written by --describe.
+func describeOutput(t *testing.T) string {
+	t.Helper()
+	var output, diagnostics bytes.Buffer
+	if got := runWithIO(&trackingReader{}, &output, &diagnostics, []string{"--describe"}); got != 0 {
+		t.Fatalf("runWithIO() exit code = %d, want 0; diagnostics = %q", got, diagnostics.String())
+	}
+	return output.String()
+}
+
+// capabilities is the last top-level field and lists only features that work
+// on the running platform (SPEC §8). It has no pidfile key until --pidfile
+// exists.
+func TestRun_DescribeCapabilitiesIsLastTopLevelField(t *testing.T) {
+	output := describeOutput(t)
+	decoder := json.NewDecoder(strings.NewReader(output))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		t.Fatalf("first token = %v, %v; want {", token, err)
+	}
+	var keys []string
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, token.(string))
+		var skipped json.RawMessage
+		if err := decoder.Decode(&skipped); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"schema_version", "name", "version", "cli_schema", "stream_semantics", "state_machine", "side_effects", "capabilities"}
+	if !describeEqualStrings(keys, want) {
+		t.Fatalf("top-level keys = %v, want %v", keys, want)
+	}
+	if strings.Contains(output, `"pidfile"`) {
+		t.Fatalf("description mentions pidfile before --pidfile exists: %q", output)
+	}
+}
+
+func TestRun_DescribeConstraintsAndHelpNameTheDiagnosticBound(t *testing.T) {
+	for _, constraint := range newDescription().CLISchema.Constraints {
+		if strings.Contains(constraint, "100ms") || strings.Contains(constraint, "contention") {
+			t.Errorf("constraint still describes the contention grace: %q", constraint)
+		}
+	}
+	var output strings.Builder
+	if got := runWithIO(&trackingReader{}, &output, io.Discard, []string{"--help"}); got != 0 {
+		t.Fatalf("help exit code = %d, want 0", got)
+	}
+	for _, phrase := range []string{"3 to 2147483647", "200ms"} {
+		if !strings.Contains(output.String(), phrase) {
+			t.Errorf("help = %q, missing %q", output.String(), phrase)
+		}
+	}
+}
+
+func TestREADMEDocumentsDeliveryProfileAndEventsFD(t *testing.T) {
+	readme, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Join(strings.Fields(strings.ReplaceAll(string(readme), "`", "")), " ")
+	for _, phrase := range []string{
+		"delivery profile is best-effort",
+		"it sets FD_CLOEXEC on the duplicate and on the descriptor number the caller passed",
+		"between 3 and 2147483647",
+	} {
+		if !strings.Contains(text, phrase) {
+			t.Errorf("README missing %q", phrase)
 		}
 	}
 }

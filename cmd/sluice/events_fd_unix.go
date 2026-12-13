@@ -12,16 +12,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Unix descriptor syscalls use a signed 32-bit kernel descriptor even when
-// Go's int and uintptr are wider.
-const maxUnixEventFD = 1<<31 - 1
-
 func eventFDPlatform() (bool, []string, string) {
 	return true, []string{"FIFO", "socket"}, "O_NONBLOCK"
 }
 
 func unixEventFD(fd uintptr) (int, error) {
-	if fd > maxUnixEventFD {
+	if fd > maxEventsFD {
 		return 0, errors.New("event file descriptor exceeds the Unix 32-bit range")
 	}
 	return int(fd), nil
@@ -75,7 +71,12 @@ func duplicateEventFile(fd uintptr) (*os.File, error) {
 	if file == nil {
 		return nil, fmt.Errorf("invalid duplicated file descriptor %d", ownedFD)
 	}
+	// Neither the duplicate nor the caller's number may leak into a process
+	// sluice might exec (shared spec G5). This sets only FD_CLOEXEC and leaves
+	// the caller's file status flags alone (shared spec C7); it runs after
+	// validation so a rejected descriptor is left untouched.
 	unix.CloseOnExec(ownedFD)
+	unix.CloseOnExec(fdInt)
 	closeOwnedFD = false
 	return file, nil
 }

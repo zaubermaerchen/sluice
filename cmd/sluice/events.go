@@ -94,83 +94,6 @@ func (emitter *eventEmitter) close() {
 	emitter.mu.Unlock()
 }
 
-// This grace period preserves primary diagnostics during brief warning writes
-// without letting a side-channel warning indefinitely delay CLI termination.
-// It limits contention waiting, not the primary diagnostic's own stderr write.
-const eventWarningContentionGrace = 100 * time.Millisecond
-
-type diagnosticWriter struct {
-	writer      io.Writer
-	mu          sync.Mutex
-	warningDone chan struct{}
-}
-
-func newDiagnosticWriter(writer io.Writer) *diagnosticWriter {
-	return &diagnosticWriter{writer: writer}
-}
-
-func (writer *diagnosticWriter) Write(p []byte) (int, error) {
-	writer.mu.Lock()
-	for writer.warningDone != nil {
-		done := writer.warningDone
-		writer.mu.Unlock()
-		<-done
-		writer.mu.Lock()
-	}
-	defer writer.mu.Unlock()
-	return writer.writer.Write(p)
-}
-
-func (writer *diagnosticWriter) writeWarning(message string) {
-	writer.mu.Lock()
-	done := make(chan struct{})
-	writer.warningDone = done
-	writer.mu.Unlock()
-	_, _ = io.WriteString(writer.writer, message)
-	writer.mu.Lock()
-	writer.warningDone = nil
-	// Publish completion only after the write has returned; subsequent writes
-	// still acquire mu, preserving serialization even at the timeout boundary.
-	close(done)
-	writer.mu.Unlock()
-}
-
-// Primary errors remain synchronous unless an active event warning outlasts
-// the contention grace period. No additional goroutine is needed for reporting.
-func reportPrimaryFailure(diagnostics io.Writer, format string, args ...any) {
-	if writer, ok := diagnostics.(*diagnosticWriter); ok {
-		writer.mu.Lock()
-		if done := writer.warningDone; done != nil {
-			writer.mu.Unlock()
-			timer := time.NewTimer(eventWarningContentionGrace)
-			defer timer.Stop()
-			if !waitEventWarning(done, timer.C) {
-				return
-			}
-			writer.mu.Lock()
-		}
-		defer writer.mu.Unlock()
-		diagnostics = writer.writer
-	}
-	_, _ = fmt.Fprintf(diagnostics, format, args...)
-}
-
-func waitEventWarning(done <-chan struct{}, graceExpired <-chan time.Time) bool {
-	select {
-	case <-done:
-		return true
-	case <-graceExpired:
-		// Both notifications can be ready after the reporter is rescheduled.
-		// A completed warning still permits the synchronous primary diagnostic.
-		select {
-		case <-done:
-			return true
-		default:
-			return false
-		}
-	}
-}
-
 func reportEventFailure(diagnostics io.Writer, err error) {
 	if diagnostics == nil {
 		return
@@ -179,12 +102,9 @@ func reportEventFailure(diagnostics io.Writer, err error) {
 	// A diagnostic writer can be a pipe whose reader is stalled. Reporting in a
 	// separate goroutine keeps a failed observation path from stopping the
 	// stream state machine or data copy. Exit never waits for this one attempt,
-	// so delivery before process termination is not guaranteed.
+	// so delivery before process termination is not guaranteed. It is a single
+	// write, independent of primary diagnostics (SPEC §10.2).
 	go func() {
-		if writer, ok := diagnostics.(*diagnosticWriter); ok {
-			writer.writeWarning(message)
-			return
-		}
 		_, _ = io.WriteString(diagnostics, message)
 	}()
 }
