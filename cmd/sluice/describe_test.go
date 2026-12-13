@@ -47,7 +47,7 @@ func TestRun_DescribeDurationAndEventRateCautionsMatchREADME(t *testing.T) {
 			"asynchronously attempts one stderr warning",
 			"process exit does not wait for the warning to finish",
 			"Delivery before process termination is not guaranteed",
-			"Primary diagnostics are written independently of the warning, with the same 200ms bound as every other diagnostic",
+			"Primary diagnostics are written independently of the warning, with the same 200ms bound as other diagnostics written before exit",
 			"if the descriptor cannot accept an event, the existing write-failure behavior disables further event output",
 		}},
 	} {

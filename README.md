@@ -176,7 +176,7 @@ normal stream behavior. It asynchronously attempts one stderr warning; warning
 delivery is best effort, and process exit does not wait for the warning to
 finish. Delivery before process termination is not guaranteed. Primary
 diagnostics are written independently of the warning, with the same 200ms
-bound as every other diagnostic. A failed nonblocking socket
+bound as other diagnostics written before exit. A failed nonblocking socket
 write may leave a partial final JSON line; consumers should discard an
 incomplete line after an event-stream failure.
 
