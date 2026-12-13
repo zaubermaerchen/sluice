@@ -669,8 +669,10 @@ func TestRunEventsFDStalledWarningDoesNotDelayExit(t *testing.T) {
 	}
 }
 
-// The primary diagnostic goes through the same bound as every other
-// diagnostic, even while the events warning is in progress.
+// With --events-fd set, the primary diagnostic is written within the same
+// bound as other diagnostics. The case where the events warning is still in
+// progress is covered by TestRunEventsFDStalledWarningDoesNotDelayExit
+// (primary I/O error).
 func TestRunEventsFDPrimaryDiagnosticIsBounded(t *testing.T) {
 	events := newTestEventSink(t)
 	diagnostics := newStalledDiagnostics()

@@ -135,7 +135,7 @@ func newDescription() description {
 				"Help takes priority over all other arguments regardless of order, writes to stdout, and exits with code 0.",
 				"Parse errors write to stderr, exit with code 2, and include a short --help hint without full usage.",
 				"Configuration and startup validation errors write to stderr and exit with code 2 without full usage.",
-				"Runtime I/O errors write one diagnostic line to stderr and exit with code 1 without usage. Every diagnostic, including parse and validation errors, is written with a single write that sluice waits for at most 200ms, so a closed or stalled stderr does not change the exit status; if stderr does not accept the write in that time, the diagnostic may be lost.",
+				"Runtime I/O errors write one diagnostic line to stderr and exit with code 1 without usage. Every diagnostic that sluice writes before exiting, including parse and validation errors, is written with a single write that sluice waits for at most 200ms, so a closed or stalled stderr does not change the exit status; if stderr does not accept the write in that time, the diagnostic may be lost. The one-time --events-fd warning is not waited for.",
 				"If stdout's reader disconnects (a write fails with EPIPE), sluice exits with code 0 without a diagnostic or event on Unix, and with code 1 and a diagnostic on other platforms; the same applies to --help, --version and --describe output. A stdin read error is never treated as a downstream disconnect. Other write errors exit with code 1.",
 			},
 			Options: []cliOptionDescription{

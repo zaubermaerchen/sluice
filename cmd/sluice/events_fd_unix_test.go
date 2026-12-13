@@ -93,7 +93,7 @@ func TestEventEmitterProtectsAndDuplicatesCallerDescriptor(t *testing.T) {
 }
 
 // A descriptor that fails validation is left exactly as it was.
-func TestRunEventsFDRejectedDescriptorKeepsCloseOnExitClear(t *testing.T) {
+func TestRunEventsFDRejectedDescriptorKeepsCloseOnExecClear(t *testing.T) {
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -152,8 +152,7 @@ func TestRunEventsFDRejectsUnixDescriptorThatWouldTruncate(t *testing.T) {
 		t.Skip("Unix descriptor truncation alias requires a 64-bit uintptr")
 	}
 	events := newTestEventSink(t)
-	base := uintptr(1)
-	highFD := (base << 32) | events.fd
+	highFD := uint64(1)<<32 | uint64(events.fd)
 	stdin := &trackingReader{}
 	var stdout, stderr bytes.Buffer
 	status := runWithIO(stdin, &stdout, &stderr, []string{

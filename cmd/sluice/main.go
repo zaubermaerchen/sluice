@@ -119,8 +119,9 @@ func runWithIO(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
 		fmt.Fprintln(fs.Output(), "Lifecycle events:")
 		fmt.Fprintln(fs.Output(), "  --events-fd N writes committed stream transitions as JSONL; N must be 3 to 2147483647")
 		fmt.Fprintln(fs.Output(), "Diagnostics:")
-		fmt.Fprintln(fs.Output(), "  each diagnostic is one write to stderr that sluice waits for at most 200ms,")
-		fmt.Fprintln(fs.Output(), "  so a closed or stalled stderr does not change the exit status")
+		fmt.Fprintln(fs.Output(), "  each diagnostic written before exit is one write to stderr that sluice waits for at most 200ms,")
+		fmt.Fprintln(fs.Output(), "  so a closed or stalled stderr does not change the exit status;")
+		fmt.Fprintln(fs.Output(), "  the one-time --events-fd warning is not waited for")
 		fmt.Fprintln(fs.Output(), "Examples:")
 		fmt.Fprintln(fs.Output(), "  sluice --open signal:USR1 --close signal:USR2 closed")
 		fmt.Fprintln(fs.Output(), "  sluice --open signal:USR1 --close signal:USR1 closed")
@@ -280,7 +281,9 @@ const maxEventsFD = 1<<31 - 1
 
 func parseEventsFD(value string) (uintptr, error) {
 	parsedValue := strings.TrimPrefix(value, "+")
-	fd, err := strconv.ParseUint(parsedValue, 10, strconv.IntSize)
+	// Parse with 64 bits on every GOARCH so that the range check below reports
+	// the maximum on 32-bit targets too, rather than a ParseUint range error.
+	fd, err := strconv.ParseUint(parsedValue, 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf("invalid file descriptor for --events-fd: %w", err)
 	}
