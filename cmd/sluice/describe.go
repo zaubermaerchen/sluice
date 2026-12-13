@@ -21,9 +21,9 @@ type description struct {
 }
 
 // capabilitiesDescription lists only the optional features that work on the
-// running platform (shared spec C2). With none it encodes as {}. A pidfile key
-// is added together with --pidfile.
+// running platform (shared spec C2). With none it encodes as {}.
 type capabilitiesDescription struct {
+	Pidfile  bool                `json:"pidfile,omitempty"`
 	EventsFD *eventsFDCapability `json:"events_fd,omitempty"`
 }
 
@@ -31,12 +31,19 @@ type eventsFDCapability struct {
 	Profile string `json:"profile"`
 }
 
-func newCapabilities() capabilitiesDescription {
-	var capabilities capabilitiesDescription
-	if supported, _, _ := eventFDPlatform(); supported {
+// newCapabilitiesFor takes the platform facts as arguments so the three
+// SPEC §8 values can be tested without the platform constants.
+func newCapabilitiesFor(pidfile, eventsFD bool) capabilitiesDescription {
+	capabilities := capabilitiesDescription{Pidfile: pidfile}
+	if eventsFD {
 		capabilities.EventsFD = &eventsFDCapability{Profile: "best-effort"}
 	}
 	return capabilities
+}
+
+func newCapabilities() capabilitiesDescription {
+	eventsFD, _, _ := eventFDPlatform()
+	return newCapabilitiesFor(pidfileSupported, eventsFD)
 }
 
 type cliDescription struct {
@@ -127,7 +134,7 @@ func newDescription() description {
 		Name:          "sluice",
 		Version:       currentVersion(),
 		CLISchema: cliDescription{
-			Usage: "sluice [--mode block|discard] [--events-fd N] --open EVENT --close EVENT open|closed",
+			Usage: "sluice [--mode block|discard] [--events-fd N] [--pidfile PATH] --open EVENT --close EVENT open|closed",
 			Constraints: []string{
 				"--open and --close cannot both be zero-duration events",
 				"Options must precede the initial state; an option after the state is an argument-order error.",
@@ -142,7 +149,7 @@ func newDescription() description {
 				{
 					Name:       "--describe",
 					Type:       "boolean",
-					Conflicts:  []string{"--version", "--mode", "--open", "--close", "--events-fd", "INITIAL_STATE"},
+					Conflicts:  []string{"--version", "--mode", "--open", "--close", "--events-fd", "--pidfile", "INITIAL_STATE"},
 					Standalone: true,
 				},
 				{
@@ -154,7 +161,7 @@ func newDescription() description {
 				{
 					Name:       "--version",
 					Type:       "boolean",
-					Conflicts:  []string{"--describe", "--mode", "--open", "--close", "--events-fd", "INITIAL_STATE"},
+					Conflicts:  []string{"--describe", "--mode", "--open", "--close", "--events-fd", "--pidfile", "INITIAL_STATE"},
 					Standalone: true,
 				},
 				{
@@ -166,6 +173,8 @@ func newDescription() description {
 				{Name: "--open", Type: "event", Required: true},
 				{Name: "--close", Type: "event", Required: true},
 				{Name: "--events-fd", Type: "fd", Minimum: 3},
+				// Listed on every platform; capabilities says where it works.
+				{Name: "--pidfile", Type: "path"},
 			},
 			EventForms: []eventFormDescription{
 				{

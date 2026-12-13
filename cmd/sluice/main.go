@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,6 +51,7 @@ type config struct {
 	initial     streamState
 	eventsFD    uintptr
 	eventsFDSet bool
+	pidfile     string
 }
 
 type singleValue struct {
@@ -78,14 +80,38 @@ type armedEvent struct {
 func main() {
 	// Before anything is written to stdout or stderr (SPEC §10.1 step 1).
 	subscribeSIGPIPE()
-	os.Exit(run(os.Stdout, os.Stderr, os.Args[1:]))
+	// The release function is not called: until the process exits, a
+	// termination signal must still reach the PID file watcher, or the default
+	// action would end the process whichever exit cause was claimed first
+	// (SPEC §10.2).
+	status, _ := execute(os.Stdin, os.Stdout, os.Stderr, os.Args[1:])
+	os.Exit(status)
 }
 
 func run(stdout, stderr io.Writer, args []string) int {
 	return runWithIO(os.Stdin, stdout, stderr, args)
 }
 
+// runWithIO is execute for in-process callers: it also undoes the
+// process-wide subscriptions that --pidfile made, so they leave none behind.
 func runWithIO(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
+	status, release := execute(stdin, stdout, stderr, args)
+	release()
+	return status
+}
+
+// execute runs sluice and returns the exit status together with a release
+// function that undoes the termination-signal subscription made for --pidfile.
+// Only in-process callers call it (see main).
+func execute(stdin io.Reader, stdout, stderr io.Writer, args []string) (int, func()) {
+	release := func() {}
+	status := parseAndRun(stdin, stdout, stderr, args, &release)
+	return status, release
+}
+
+// parseAndRun parses the command line and runs it. Every path before the state
+// machine leaves *release alone: nothing process-wide has been subscribed yet.
+func parseAndRun(stdin io.Reader, stdout, stderr io.Writer, args []string, release *func()) int {
 	fs := flag.NewFlagSet("sluice", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 
@@ -95,17 +121,19 @@ func runWithIO(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
 	var openValue singleValue
 	var closeValue singleValue
 	var eventsFDValue singleValue
+	var pidfileValue singleValue
 	fs.Var(&modeValue, "mode", "stream mode `MODE` (block|discard)")
 	fs.Var(&openValue, "open", "open on `EVENT`")
 	fs.Var(&closeValue, "close", "close on `EVENT`")
 	fs.Var(&eventsFDValue, "events-fd", "`N` is the Unix file descriptor or inherited Windows HANDLE for JSONL lifecycle events")
+	fs.Var(&pidfileValue, "pidfile", "write the process ID to `PATH` and remove it on exit (Unix-like systems only)")
 	// printHelp builds the text first and writes it once so a write failure
 	// can be classified like the other meta outputs.
 	printHelp := func() int {
 		var help strings.Builder
 		fs.SetOutput(&help)
 		fmt.Fprintf(fs.Output(), "Usage of %s:\n", fs.Name())
-		fmt.Fprintln(fs.Output(), "  sluice [--mode block|discard] [--events-fd N] --open EVENT --close EVENT open|closed")
+		fmt.Fprintln(fs.Output(), "  sluice [--mode block|discard] [--events-fd N] [--pidfile PATH] --open EVENT --close EVENT open|closed")
 		fmt.Fprintln(fs.Output(), "")
 		fmt.Fprintln(fs.Output(), "open|closed is the initial stream state: open forwards stdin; closed starts closed.")
 		fmt.Fprintln(fs.Output(), "Events:")
@@ -119,6 +147,13 @@ func runWithIO(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
 		fmt.Fprintln(fs.Output(), "Lifecycle events:")
 		fmt.Fprintln(fs.Output(), "  --events-fd N writes committed stream transitions as JSONL; N must be 3 to 2147483647")
 		fmt.Fprintln(fs.Output(), "  Delivery is best-effort: a failed write disables further event output.")
+		fmt.Fprintln(fs.Output(), "PID file:")
+		fmt.Fprintln(fs.Output(), "  --pidfile PATH writes the process ID to PATH once sluice has armed the event that leaves the")
+		fmt.Fprintln(fs.Output(), "  initial state, and removes it on exit. PATH must not exist yet: an existing file or a")
+		fmt.Fprintln(fs.Output(), "  creation failure exits with status 2. The parent directory is not created and must be")
+		fmt.Fprintln(fs.Output(), "  writable only by the current user (and root), such as a systemd RuntimeDirectory, /run,")
+		fmt.Fprintln(fs.Output(), "  or $XDG_RUNTIME_DIR. With --pidfile, SIGTERM, SIGINT, and SIGHUP remove the file and then")
+		fmt.Fprintln(fs.Output(), "  end sluice by that same signal. Unix-like systems only.")
 		fmt.Fprintln(fs.Output(), "Diagnostics:")
 		fmt.Fprintln(fs.Output(), "  each diagnostic written before exit is one write to stderr that sluice waits for at most 200ms,")
 		fmt.Fprintln(fs.Output(), "  so a closed or stalled stderr does not change the exit status;")
@@ -186,12 +221,14 @@ func runWithIO(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
 		return metaOutputStatus(stderr, "version", err)
 	}
 
-	cfg, err := parseConfigWithEventsFD(modeValue, openValue, closeValue, eventsFDValue, fs.Args())
+	cfg, err := parseConfigWithEventsFD(modeValue, openValue, closeValue, eventsFDValue, pidfileValue, fs.Args())
 	if err != nil {
 		writeDiagnostic(stderr, "sluice: %v\n", err)
 		return 2
 	}
-	return runStateMachine(stdin, stdout, stderr, cfg)
+	status, undo := runStateMachineRelease(stdin, stdout, stderr, cfg, armEvent)
+	*release = undo
+	return status
 }
 
 // metaOutputStatus maps the write result of --help, --version or --describe to
@@ -220,7 +257,7 @@ func longOptionDiagnostic(message string) string {
 	return message
 }
 
-func parseConfigWithEventsFD(modeValue, openValue, closeValue, eventsFDValue singleValue, args []string) (config, error) {
+func parseConfigWithEventsFD(modeValue, openValue, closeValue, eventsFDValue, pidfileValue singleValue, args []string) (config, error) {
 	if !openValue.set {
 		return config{}, errors.New("--open is required")
 	}
@@ -236,6 +273,21 @@ func parseConfigWithEventsFD(modeValue, openValue, closeValue, eventsFDValue sin
 		}
 		cfg.eventsFD = fd
 		cfg.eventsFDSet = true
+	}
+	if pidfileValue.set {
+		if pidfileValue.value == "" {
+			return config{}, errors.New("--pidfile requires a non-empty path")
+		}
+		if !pidfileSupported {
+			return config{}, errors.New("--pidfile is not supported on this platform")
+		}
+		// Resolved now so that a later change of the working directory cannot
+		// move the file (SPEC §7).
+		path, err := filepath.Abs(pidfileValue.value)
+		if err != nil {
+			return config{}, fmt.Errorf("invalid --pidfile path %q: %w", pidfileValue.value, err)
+		}
+		cfg.pidfile = path
 	}
 	switch modeValue.value {
 	case "block":
@@ -481,9 +533,26 @@ func runStateMachine(stdin io.Reader, stdout, stderr io.Writer, cfg config) int 
 	return runStateMachineWithArmer(stdin, stdout, stderr, cfg, armEvent)
 }
 
+// runStateMachineWithArmer is runStateMachineRelease for in-process callers: it
+// also undoes the termination-signal subscription made for --pidfile.
 func runStateMachineWithArmer(stdin io.Reader, stdout, stderr io.Writer, cfg config, arm func(event) (armedEvent, error)) int {
+	status, release := runStateMachineRelease(stdin, stdout, stderr, cfg, arm)
+	release()
+	return status
+}
+
+// runStateMachineRelease runs the state machine and returns the exit status
+// with the function that undoes the termination-signal subscription. Startup
+// follows SPEC §10.1: events-fd validation, termination capture (only with
+// --pidfile), the event that leaves the initial state, the PID file, the
+// startup transition, then stdin. Every path that returns a status removes the
+// PID file first and only then writes its diagnostic (shared spec C6).
+func runStateMachineRelease(stdin io.Reader, stdout, stderr io.Writer, cfg config, arm func(event) (armedEvent, error)) (int, func()) {
 	stream := newStream(stdin, stdout, cfg.mode)
 	state := cfg.initial
+	// Every writer of stderr that can run concurrently with another goes
+	// through this one wrapper: primary diagnostics, the one-time events
+	// warning, and the PID file removal warning of the termination watcher.
 	if stderr != nil {
 		stderr = &serialWriter{w: stderr}
 	}
@@ -493,10 +562,18 @@ func runStateMachineWithArmer(stdin io.Reader, stdout, stderr io.Writer, cfg con
 		emitter, emitterErr = newEventEmitterChecked(cfg.eventsFD, stderr, time.Now)
 		if emitterErr != nil {
 			writeDiagnostic(stderr, "sluice: %v\n", emitterErr)
-			return 2
+			return 2, func() {}
 		}
 		defer emitter.close()
 	}
+
+	// Termination signals are caught only with --pidfile (SPEC D-1), after
+	// every check that can still fail with 2, so a pre-start error needs no
+	// cleanup. The process path never unsubscribes: after an exit cause was
+	// claimed, a later signal must still reach the watcher instead of killing
+	// the process with the default action while a diagnostic is written.
+	pidfile := newPidfileRuntime(cfg.pidfile, stderr)
+	release := pidfile.stopWatching
 
 	if cfg.open.kind == eventSignal || cfg.close.kind == eventSignal {
 		// Defer process-wide signal changes until event output setup has succeeded.
@@ -505,12 +582,36 @@ func runStateMachineWithArmer(stdin io.Reader, stdout, stderr io.Writer, cfg con
 
 	armed, err := arm(eventForState(cfg, state))
 	if err != nil {
+		// Claim the exit like every other status-returning path: a termination
+		// that claimed it first decides the outcome.
+		pidfile.finishNormal()
 		writeDiagnostic(stderr, "sluice: cannot arm event: %v\n", err)
-		return 1
+		return 1, release
 	}
 	defer func() {
 		armed.stop()
 	}()
+
+	// The PID file is created once the event that leaves the initial state is
+	// armed, so its appearance means signals sent from then on are received
+	// (SPEC §7, Q-5). It comes before any event is written and before stdin is
+	// read, so a creation failure leaves no side effect. An initial event that
+	// is already due does not skip it.
+	if created, err := pidfile.publish(); err != nil {
+		if !pidfile.claimCreateFailure() {
+			// A termination signal claimed the exit first and ends the process
+			// by that signal; the diagnostic is reported but may be lost.
+			writeDiagnostic(stderr, "sluice: %v\n", err)
+			pidfile.wait()
+		}
+		armed.stop()
+		pidfile.failureCleanedUp()
+		writeDiagnostic(stderr, "sluice: %v\n", err)
+		return 2, release
+	} else if !created {
+		pidfile.wait()
+	}
+
 	// Resolve one already-ready event before enabling stdin. Startup publishes
 	// state once, after this readiness check and before stdin starts; unlike the
 	// loop below, it does not publish each transition immediately. This keeps a
@@ -523,8 +624,9 @@ func runStateMachineWithArmer(stdin io.Reader, stdout, stderr io.Writer, cfg con
 		}
 		next, armErr := arm(eventForState(cfg, nextState))
 		if armErr != nil {
+			pidfile.finishNormal()
 			writeDiagnostic(stderr, "sluice: cannot arm event: %v\n", armErr)
-			return 1
+			return 1, release
 		}
 		armed.stop()
 		armed = next
@@ -534,7 +636,14 @@ func runStateMachineWithArmer(stdin io.Reader, stdout, stderr io.Writer, cfg con
 
 	stream.setState(state)
 	if state != cfg.initial {
-		emitter.emit(streamStateEvent(state))
+		// Once a termination has begun no event is written; it owns the exit.
+		if !pidfile.emit(func() { emitter.emit(streamStateEvent(state)) }) {
+			pidfile.wait()
+		}
+	}
+	// A termination that began meanwhile owns the exit: do not start reading.
+	if pidfile.ending() {
+		pidfile.wait()
 	}
 	copyResult := make(chan error, 1)
 	go func() {
@@ -545,14 +654,17 @@ func runStateMachineWithArmer(stdin io.Reader, stdout, stderr io.Writer, cfg con
 	for {
 		select {
 		case err := <-copyResult:
+			// Claim the exit and remove the PID file before any diagnostic,
+			// which can stall on a full stderr (shared spec C6).
+			pidfile.finishNormal()
 			if err != nil {
 				if isStdoutDisconnect(err) {
-					return 0
+					return 0, release
 				}
 				writeDiagnostic(stderr, "sluice: I/O error: %v\n", err)
-				return 1
+				return 1, release
 			}
-			return 0
+			return 0, release
 
 		case <-armed.ch:
 			// Preserve this order: determine next state, arm its condition, stop
@@ -565,14 +677,19 @@ func runStateMachineWithArmer(stdin io.Reader, stdout, stderr io.Writer, cfg con
 			}
 			next, armErr := arm(eventForState(cfg, nextState))
 			if armErr != nil {
+				pidfile.finishNormal()
 				writeDiagnostic(stderr, "sluice: cannot arm event: %v\n", armErr)
-				return 1
+				return 1, release
 			}
 			armed.stop()
 			armed = next
 			state = nextState
 			stream.setState(state)
-			emitter.emit(streamStateEvent(state))
+			// Decided under the lifecycle lock: no event is written once a
+			// termination began, whichever started first (SPEC §6.1).
+			if !pidfile.emit(func() { emitter.emit(streamStateEvent(state)) }) {
+				pidfile.wait()
+			}
 		}
 	}
 }

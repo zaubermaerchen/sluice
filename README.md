@@ -59,7 +59,7 @@ provide platform archives containing the binary, `LICENSE`, and this
 ## Usage
 
 ```text
-sluice [--mode block|discard] [--events-fd N] --open EVENT --close EVENT open|closed
+sluice [--mode block|discard] [--events-fd N] [--pidfile PATH] --open EVENT --close EVENT open|closed
 ```
 
 Options must precede the initial state; an option after the state is an
@@ -140,6 +140,11 @@ current CLI, stream semantics, state machine, and platform capabilities. It
 also must be used by itself; help takes priority over describe validation. Its
 `schema_version` starts at `1`; consumers should ignore unknown fields, while
 existing field meanings remain compatible within a schema version.
+`capabilities` lists only the optional features that work on the running
+platform: `{"pidfile":true,"events_fd":{"profile":"best-effort"}}` on Unix-like
+systems, `{"events_fd":{"profile":"best-effort"}}` on Windows, and `{}` on other
+platforms. `cli_schema` lists `--pidfile` on every platform, whether or not it
+works there.
 
 ### Lifecycle events
 
@@ -205,6 +210,113 @@ print(stdout.decode(), end="")
 print(events.decode(), end="")
 PY
 ```
+
+## `--pidfile`
+
+`--pidfile PATH` and `--pidfile=PATH` write the process ID of `sluice` to `PATH`
+so that a supervisor or script can send `sluice` its event signals
+(`signal:USR1`, `signal:USR2`) and stop it. The file is created with
+[lapid](https://github.com/zaubermaerchen/lapid), which links a fully written
+file into place and never overwrites an existing one, and is removed when
+`sluice` exits. `PATH` is resolved to an absolute path at startup, so a later
+change of the working directory cannot move it. Use `--pidfile=PATH` for a
+`PATH` that looks like an option. The option may be given once, and an empty
+`PATH` is an error. It is available on Unix-like systems only; elsewhere
+`--pidfile` is a startup validation error (exit status 2).
+
+Precondition: the directory that holds the PID file must be writable only by the
+user that runs `sluice` and by root. `sluice` removes the file only if it is
+still the one it created, but that check and the removal are not atomic, so
+another user who can write to the directory could replace the file in between.
+Use a private directory such as one created by systemd's `RuntimeDirectory=`,
+`/run` (for a service), or `$XDG_RUNTIME_DIR` (for a user), not a shared one
+such as `/tmp`.
+
+`sluice` exits on its own at the end of its input, so a script that wants to
+send it a signal needs an input that stays open. The example below uses a FIFO
+that the script holds open itself; a real producer would write to file
+descriptor 3. It uses a fresh directory per run, so a file left by an earlier
+run can neither be mistaken for this run's file nor hide a startup failure.
+`mktemp -d` creates a directory that only the current user can write to, and
+the example stops if it fails. The script waits until the PID file exists or
+`sluice` has exited (for example with status 2). It sends the signal only in
+the first case and exits with `sluice`'s status:
+
+```sh
+dir=$(mktemp -d) || exit 1
+mkfifo "$dir/in" || { rm -rf "$dir"; exit 1; }
+exec 3<>"$dir/in"
+sluice --pidfile "$dir/sluice.pid" --open signal:USR1 --close signal:USR2 closed <"$dir/in" 3>&- >output.log &
+job=$!
+while [ ! -e "$dir/sluice.pid" ] && kill -0 "$job" 2>/dev/null; do sleep 0.1; done
+printf '%s\n' forwarded >&3
+[ -e "$dir/sluice.pid" ] && kill -USR1 "$job"
+exec 3>&-
+wait "$job"
+status=$?
+rm -rf "$dir"
+exit "$status"
+```
+
+The PID in the file is the PID of `sluice`, here also available as `$!`.
+Opening the FIFO for reading and writing with `<>` does not block (a Linux, BSD,
+and macOS behavior that POSIX leaves unspecified), and the script's descriptor 3
+keeps the input from reaching end of file until the script closes it. `3>&-`
+closes that descriptor in `sluice` itself: otherwise `sluice` would hold a write
+end of its own input, and closing the script's descriptor would never produce
+end of file. The stream starts CLOSED in `block` mode, so `sluice` reads
+nothing until `USR1` opens it; the line written before the signal therefore
+waits in the FIFO and is forwarded after the signal, whatever the timing, and
+the end of input that follows ends `sluice` with status 0. The shell cannot
+close the gap between checking the file and sending the signal completely: if
+`sluice` ends in between anyway (for example because of a termination signal
+from elsewhere), the shell reaps it and the signal could reach a process that
+reused its PID.
+
+Operational notes:
+
+- The PID file appears only after `sluice` has armed the event that leaves the
+  initial state (and, with signal events, set up its signal handling), and
+  before it reads standard input. Its existence therefore means `sluice` is
+  ready: send `USR1` or `USR2` only after the file exists, because an earlier
+  signal may be lost or terminate `sluice` by the default action. Without
+  `--pidfile`, there is no such guarantee.
+- If the initial event is already due (`duration:0s`), `sluice` still creates
+  the PID file before it makes the startup transition and starts reading. A
+  script must not insist on seeing the file: the loop above also stops when
+  `sluice` has exited.
+- If a file already exists at `PATH`, or the file cannot be created, `sluice`
+  exits with status 2, writes nothing to stdout and no `--events-fd` events,
+  and does not read stdin. An existing file is never overwritten. A file left
+  behind by a `sluice` that was killed with `SIGKILL` (or that crashed or lost
+  power) is not cleaned up and must be removed before the next start.
+- Do not trust the PID in a leftover file: the process ID may have been reused
+  by an unrelated process. `sluice` does not lock the file, check whether the
+  recorded process is alive, or read it.
+- The parent directory is not created; create it first. `sluice` does not call
+  `fsync`.
+- The file is removed at the end of input, when the reader of stdout goes away,
+  and after a runtime error, before `sluice` exits and before it writes the
+  diagnostic of a runtime error. If removal fails (for example because someone
+  replaced or removed the file), `sluice` writes a warning to stderr and keeps
+  its exit status.
+- With `--pidfile`, `sluice` also catches `SIGTERM`, `SIGINT`, and `SIGHUP`. It
+  removes the PID file without waiting for any stdin or stdout I/O, then
+  re-raises the same signal, so a parent sees termination by that signal. Data
+  that is still being written, and in `block` mode the held chunk of a read that
+  completed while CLOSED, is discarded, and a warning written during this exit
+  may be lost. Termination and end of input write no `--events-fd` events, and
+  once termination has begun no transition event is written. `SIGINT` and
+  `SIGHUP` stay ignored if they were ignored when `sluice` started (for example
+  `SIGHUP` under `nohup`). Without `--pidfile`, `sluice` catches none of these signals and the Go
+  default applies, as before.
+- No PID file is created with `--help`, `--version`, or `--describe`. `--help`
+  takes precedence. Combining `--pidfile` with `--version` or `--describe` is an
+  argument error (exit status 2).
+- The path is made absolute without resolving symbolic links, so `..` is
+  removed lexically. Avoid paths that go through a symbolic link and then back
+  up with `..` (such as `link/../sluice.pid`): `sluice` would use a different
+  file than the one a watcher opens through the same path.
 
 ## Examples
 
