@@ -306,11 +306,17 @@ Operational notes:
   that is still being written, and in `block` mode the held chunk of a read that
   completed while CLOSED, is discarded, and a warning written during this exit
   may be lost. Termination and end of input write no `--events-fd` events, and
-  once termination has begun no transition event is written. A signal that was
-  ignored when `sluice` started (for example `SIGHUP` under `nohup`) stays
-  ignored. Without `--pidfile`, `sluice` catches none of these signals and the Go
+  once termination has begun no transition event is written. `SIGINT` and
+  `SIGHUP` stay ignored if they were ignored when `sluice` started (for example
+  `SIGHUP` under `nohup`). Without `--pidfile`, `sluice` catches none of these signals and the Go
   default applies, as before.
-- `--pidfile` has no effect with `--help`, `--version`, or `--describe`.
+- No PID file is created with `--help`, `--version`, or `--describe`. `--help`
+  takes precedence. Combining `--pidfile` with `--version` or `--describe` is an
+  argument error (exit status 2).
+- The path is made absolute without resolving symbolic links, so `..` is
+  removed lexically. Avoid paths that go through a symbolic link and then back
+  up with `..` (such as `link/../sluice.pid`): `sluice` would use a different
+  file than the one a watcher opens through the same path.
 
 ## Examples
 
