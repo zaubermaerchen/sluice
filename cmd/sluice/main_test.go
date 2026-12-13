@@ -583,7 +583,7 @@ func TestRun_Help(t *testing.T) {
 			if stderr.Len() != 0 || stdin.read {
 				t.Fatalf("stderr = %q, stdin read = %v", stderr.String(), stdin.read)
 			}
-			for _, text := range []string{"Usage of sluice:", "open|closed is the initial stream state", "signal event forms and examples are POSIX-only", "signal:USR1 / signal:SIGUSR1", "duration:DURATION", "block: do not read stdin while closed; propagates backpressure upstream", "discard: read and discard stdin while closed", "signal:USR2 / signal:SIGUSR2", "sluice --open signal:USR1 --close signal:USR2 closed", "sluice --open signal:USR1 --close signal:USR1 closed", "sluice --open duration:5s --close duration:10s closed", "--mode", "--open", "--close", "--events-fd", "--version", "--describe", "--help", "(default block)"} {
+			for _, text := range []string{"Usage of sluice:", "open|closed is the initial stream state", "signal event forms and examples are POSIX-only", "signal:USR1 / signal:SIGUSR1", "duration:DURATION", "block: do not read stdin while closed; propagates backpressure upstream", "discard: read and discard stdin while closed", "signal:USR2 / signal:SIGUSR2", "sluice --open signal:USR1 --close signal:USR2 closed", "sluice --open signal:USR1 --close signal:USR1 closed", "sluice --open duration:5s --close duration:10s closed", "--mode", "--open", "--close", "Delivery is best-effort: a failed write disables further event output.", "--events-fd", "--version", "--describe", "--help", "(default block)"} {
 				if !strings.Contains(stdout.String(), text) {
 					t.Errorf("help missing %q: %s", text, &stdout)
 				}

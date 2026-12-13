@@ -118,6 +118,7 @@ func runWithIO(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
 		fmt.Fprintln(fs.Output(), "  discard: read and discard stdin while closed")
 		fmt.Fprintln(fs.Output(), "Lifecycle events:")
 		fmt.Fprintln(fs.Output(), "  --events-fd N writes committed stream transitions as JSONL; N must be 3 to 2147483647")
+		fmt.Fprintln(fs.Output(), "  Delivery is best-effort: a failed write disables further event output.")
 		fmt.Fprintln(fs.Output(), "Diagnostics:")
 		fmt.Fprintln(fs.Output(), "  each diagnostic written before exit is one write to stderr that sluice waits for at most 200ms,")
 		fmt.Fprintln(fs.Output(), "  so a closed or stalled stderr does not change the exit status;")
