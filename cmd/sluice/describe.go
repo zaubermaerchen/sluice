@@ -15,6 +15,28 @@ type description struct {
 	StreamSemantics streamDescription `json:"stream_semantics"`
 	StateMachine    stateDescription  `json:"state_machine"`
 	SideEffects     []sideEffect      `json:"side_effects"`
+	// Capabilities is appended after the v0.2.x fields so their order is
+	// unchanged (SPEC §8).
+	Capabilities capabilitiesDescription `json:"capabilities"`
+}
+
+// capabilitiesDescription lists only the optional features that work on the
+// running platform (shared spec C2). With none it encodes as {}. A pidfile key
+// is added together with --pidfile.
+type capabilitiesDescription struct {
+	EventsFD *eventsFDCapability `json:"events_fd,omitempty"`
+}
+
+type eventsFDCapability struct {
+	Profile string `json:"profile"`
+}
+
+func newCapabilities() capabilitiesDescription {
+	var capabilities capabilitiesDescription
+	if supported, _, _ := eventFDPlatform(); supported {
+		capabilities.EventsFD = &eventsFDCapability{Profile: "best-effort"}
+	}
+	return capabilities
 }
 
 type cliDescription struct {
@@ -113,7 +135,7 @@ func newDescription() description {
 				"Help takes priority over all other arguments regardless of order, writes to stdout, and exits with code 0.",
 				"Parse errors write to stderr, exit with code 2, and include a short --help hint without full usage.",
 				"Configuration and startup validation errors write to stderr and exit with code 2 without full usage.",
-				"Runtime I/O errors normally write synchronously to stderr and exit with code 1 without usage; if an event warning is in progress, sluice waits up to 100ms for it to finish before writing the primary diagnostic synchronously. If the warning does not finish in that contention grace period, the diagnostic is omitted and sluice exits with code 1. The grace period does not limit the primary diagnostic write itself.",
+				"Runtime I/O errors write one diagnostic line to stderr and exit with code 1 without usage. Every diagnostic that sluice writes before exiting, including parse and validation errors, is written with a single write that sluice waits for at most 200ms, so a closed or stalled stderr does not change the exit status; if stderr does not accept the write in that time, the diagnostic may be lost. The one-time --events-fd warning is not waited for.",
 				"If stdout's reader disconnects (a write fails with EPIPE), sluice exits with code 0 without a diagnostic or event on Unix, and with code 1 and a diagnostic on other platforms; the same applies to --help, --version and --describe output. A stdin read error is never treated as a downstream disconnect. Other write errors exit with code 1.",
 			},
 			Options: []cliOptionDescription{
@@ -189,7 +211,8 @@ func newDescription() description {
 			EOFBehavior:               "EOF while OPEN succeeds after forwarded bytes are written; EOF while CLOSED in discard mode succeeds after input is drained; CLOSED block mode does not start new reads; EOF returned by a read already in flight while CLOSED is deferred until OPEN, together with any final bytes. EOF returned while OPEN does not wait for a later OPEN transition. EOF emits no lifecycle event.",
 			InFlightBoundary:          "In block mode, a read already in flight when CLOSED may complete; its chunk is held until OPEN, then forwarded exactly once before another read, and no new read starts while CLOSED. A destination write already in flight may complete after CLOSED, so there is no strict transition-boundary cutoff. In discard mode, boundary bytes may be forwarded or discarded according to the transition race. These CLOSED guarantees apply once the transition is complete. While a transition is still underway, boundary bytes may already be forwarded; EOF already accepted while OPEN may complete without another OPEN.",
 		},
-		SideEffects: []sideEffect{},
+		SideEffects:  []sideEffect{},
+		Capabilities: newCapabilities(),
 	}
 }
 
@@ -221,7 +244,7 @@ func eventFDPlatformDescription() streamInterfaceDescription {
 		Supported:   true,
 		Format:      "jsonl",
 		Option:      "--events-fd",
-		Description: "Optional machine-readable observation plane for committed OPEN/CLOSED transitions. N must be at least 3. On supported platforms the caller must supply a writable FIFO/socket or named pipe that is already in the required nonblocking mode and keep that mode enabled; startup rejects descriptors that fail platform validation with usage status 2 before stdin is read. Sluice duplicates the descriptor without taking ownership of the caller's descriptor or changing its flags. Writes are immediate and nonblocking; a failed write immediately disables further event output and leaves normal stream behavior running. It asynchronously attempts one stderr warning; warning delivery is best effort, and process exit does not wait for the warning to finish. Delivery before process termination is not guaranteed. If the warning is in progress when a primary I/O error occurs, sluice waits up to 100ms for the warning to finish, then writes the primary diagnostic synchronously. If the warning does not finish in that contention grace period, the primary diagnostic is omitted so the process can exit with its original status. This 100ms bounds only warning contention, not the primary diagnostic write itself. Ordinary primary diagnostics remain synchronous. At high event rates, the consumer may not keep up; if the descriptor cannot accept an event, the existing write-failure behavior disables further event output as described above. The initial state and EOF produce no lifecycle event.",
+		Description: "Optional machine-readable observation plane for committed OPEN/CLOSED transitions. N must be between 3 and 2147483647. On supported platforms the caller must supply a writable FIFO/socket or named pipe that is already in the required nonblocking mode and keep that mode enabled; startup rejects descriptors that fail platform validation with usage status 2 before stdin is read. Sluice duplicates the descriptor without taking ownership of the caller's descriptor or changing its file status flags; on Unix it sets FD_CLOEXEC on the duplicate and on the descriptor number the caller passed. The delivery profile is best-effort. Writes are immediate and nonblocking; a failed write immediately disables further event output and leaves normal stream behavior running. It asynchronously attempts one stderr warning; warning delivery is best effort, and process exit does not wait for the warning to finish. Delivery before process termination is not guaranteed. Primary diagnostics are written independently of the warning, with the same 200ms bound as other diagnostics written before exit. At high event rates, the consumer may not keep up; if the descriptor cannot accept an event, the existing write-failure behavior disables further event output as described above. The initial state and EOF produce no lifecycle event.",
 	}
 	supported, acceptedTypes, nonblockingMode := eventFDPlatform()
 	description.Supported = supported

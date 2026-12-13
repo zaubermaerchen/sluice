@@ -83,6 +83,14 @@ for both flags; each occurrence observed by `sluice` then toggles the state.
 Rapid identical POSIX signals may be coalesced before they are observed, so
 each delivered signal is not guaranteed to produce a separate transition.
 
+With the same signal for both flags, coalescing can invert the state
+unintentionally. For example, from CLOSED, two toggle signals sent in quick
+succession leave the stream OPEN if they are coalesced into one, but CLOSED if
+both are observed. To avoid this, use distinct signals for `--open` and
+`--close`: repeating an open signal gives OPEN either way, however many of the
+repeats are observed. Even then, `sluice` does not guarantee that distinct
+signals arrive in the order sent or that every transition happens.
+
 ### Events
 
 The supported event forms are:
@@ -111,12 +119,12 @@ Use `-h` or `--help` for the command summary. Help takes priority over all
 other arguments regardless of order, writes to stdout, and exits with code 0.
 Parse errors write to stderr, exit with code 2, and include a short `--help`
 hint without full usage. Configuration and startup validation errors write to
-stderr and exit with code 2 without full usage. Runtime I/O errors normally
-write synchronously to stderr and exit with code 1 without usage; if an event
-warning is in progress, sluice waits up to 100ms for it to finish before
-writing the primary diagnostic synchronously. If the warning does not finish
-in that contention grace period, the diagnostic is omitted and sluice exits
-with code 1. The grace period does not limit the primary diagnostic write itself.
+stderr and exit with code 2 without full usage. Runtime I/O errors write one
+diagnostic line to stderr and exit with code 1 without usage. Every diagnostic that sluice writes
+before exiting, including parse and validation errors, is written with a single
+write that sluice waits for at most 200ms, so a closed or stalled stderr does
+not change the exit status; if stderr does not accept the write in that time,
+the diagnostic may be lost. The one-time --events-fd warning is not waited for.
 
 If stdout's reader disconnects (a write fails with `EPIPE`), sluice exits with
 code 0 without a diagnostic or event on Unix, and with code 1 and a diagnostic
@@ -136,7 +144,8 @@ existing field meanings remain compatible within a schema version.
 ### Lifecycle events
 
 Pass `--events-fd N` (or `--events-fd=N`) to write committed stream
-transitions as JSON Lines to file descriptor `N`, which must be at least 3:
+transitions as JSON Lines to file descriptor `N`, which must be between 3 and
+2147483647 on every platform:
 
 ```json
 {"event":"stream-open","timestamp":"2026-09-21T12:00:00.123456789Z"}
@@ -144,14 +153,18 @@ transitions as JSON Lines to file descriptor `N`, which must be at least 3:
 
 The event stream reports `stream-open` and `stream-closed` transitions in
 order. The initial state and EOF do not produce events. Timestamps are UTC in
-RFC3339Nano format. The descriptor is duplicated and remains owned by the
-caller. On Unix, it must be a writable FIFO or socket that is already in
+RFC3339Nano format. The delivery profile is `best-effort`: events are written
+without waiting, and a descriptor that cannot take one stops event output
+instead of slowing the stream. The descriptor is duplicated and remains owned
+by the caller. On Unix, it must be a writable FIFO or socket that is already in
 `O_NONBLOCK` mode. On Windows, it must be a named pipe that is already in
 `PIPE_NOWAIT` mode; `N` is the numeric value of its inherited HANDLE.
 `sluice` checks this at startup and exits with status 2
 before reading stdin when the descriptor is unsuitable. Keep the mode enabled
 while `sluice` is running because the duplicate shares the descriptor's open
-file description; `sluice` does not change the caller's descriptor flags.
+file description; `sluice` does not change the caller's file status flags. On
+Unix it sets `FD_CLOEXEC` on the duplicate and on the descriptor number the
+caller passed, so neither is inherited across an exec.
 The destination is also checked before each event write. If its mode becomes
 unsuitable or its consumer disconnects, event output is immediately disabled
 and normal stream processing continues. The checks reduce the risk of
@@ -161,13 +174,9 @@ Event writes are immediate and nonblocking. If the descriptor cannot accept an
 event, `sluice` immediately disables further event output and continues its
 normal stream behavior. It asynchronously attempts one stderr warning; warning
 delivery is best effort, and process exit does not wait for the warning to
-finish. Delivery before process termination is not guaranteed. If the warning
-is in progress when a primary I/O error occurs, sluice waits up to 100ms for
-the warning to finish, then writes the primary diagnostic synchronously. If
-the warning does not finish in that contention grace period, the primary
-diagnostic is omitted so the process can exit with its original status. This
-100ms bounds only warning contention, not the primary diagnostic write itself.
-Ordinary primary diagnostics remain synchronous. A failed nonblocking socket
+finish. Delivery before process termination is not guaranteed. Primary
+diagnostics are written independently of the warning, with the same 200ms
+bound as other diagnostics written before exit. A failed nonblocking socket
 write may leave a partial final JSON line; consumers should discard an
 incomplete line after an event-stream failure.
 

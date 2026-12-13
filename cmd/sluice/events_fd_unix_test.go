@@ -78,8 +78,40 @@ func TestEventEmitterProtectsAndDuplicatesCallerDescriptor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if callerFlags&unix.FD_CLOEXEC != 0 {
-		t.Fatalf("caller descriptor flags = %#x, want original non-CLOEXEC flags", callerFlags)
+	// The caller's descriptor number gets FD_CLOEXEC too (shared spec G5, SPEC
+	// §6.2); its file status flags are not touched.
+	if callerFlags&unix.FD_CLOEXEC == 0 {
+		t.Fatalf("caller descriptor flags = %#x, want FD_CLOEXEC", callerFlags)
+	}
+	status, err := unix.FcntlInt(uintptr(originalFD), unix.F_GETFL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status&unix.O_NONBLOCK == 0 {
+		t.Fatalf("caller status flags = %#x, want O_NONBLOCK kept", status)
+	}
+}
+
+// A descriptor that fails validation is left exactly as it was.
+func TestRunEventsFDRejectedDescriptorKeepsCloseOnExecClear(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	fd := writer.Fd()
+	if _, err := unix.FcntlInt(fd, unix.F_SETFD, 0); err != nil {
+		t.Fatal(err)
+	}
+	// The pipe is still blocking, so validation rejects it.
+	assertEventFDStartupRejected(t, fd, "nonblocking")
+	flags, err := unix.FcntlInt(fd, unix.F_GETFD, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flags != 0 {
+		t.Fatalf("rejected descriptor flags = %#x, want 0", flags)
 	}
 }
 
@@ -120,8 +152,7 @@ func TestRunEventsFDRejectsUnixDescriptorThatWouldTruncate(t *testing.T) {
 		t.Skip("Unix descriptor truncation alias requires a 64-bit uintptr")
 	}
 	events := newTestEventSink(t)
-	base := uintptr(1)
-	highFD := (base << 32) | events.fd
+	highFD := uint64(1)<<32 | uint64(events.fd)
 	stdin := &trackingReader{}
 	var stdout, stderr bytes.Buffer
 	status := runWithIO(stdin, &stdout, &stderr, []string{
@@ -136,8 +167,8 @@ func TestRunEventsFDRejectsUnixDescriptorThatWouldTruncate(t *testing.T) {
 	if stdin.read {
 		t.Fatal("startup FD validation consumed stdin")
 	}
-	if !strings.Contains(stderr.String(), "32-bit range") {
-		t.Fatalf("stderr = %q, want Unix descriptor range diagnostic", stderr.String())
+	if !strings.Contains(stderr.String(), "2147483647") {
+		t.Fatalf("stderr = %q, want the descriptor maximum in the diagnostic", stderr.String())
 	}
 }
 
@@ -346,5 +377,12 @@ func setTestEventNonblocking(t *testing.T, events *testEventSink, enabled bool) 
 	t.Helper()
 	if err := unix.SetNonblock(int(events.fd), enabled); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRun_DescribeCapabilitiesUnix(t *testing.T) {
+	const want = `,"capabilities":{"events_fd":{"profile":"best-effort"}}}` + "\n"
+	if output := describeOutput(t); !strings.HasSuffix(output, want) {
+		t.Fatalf("description = %q, want suffix %q", output, want)
 	}
 }

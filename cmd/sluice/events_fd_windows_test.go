@@ -208,3 +208,10 @@ func setTestEventNonblocking(t *testing.T, events *testEventSink, enabled bool) 
 		t.Fatal(err)
 	}
 }
+
+func TestRun_DescribeCapabilitiesWindows(t *testing.T) {
+	const want = `,"capabilities":{"events_fd":{"profile":"best-effort"}}}` + "\n"
+	if output := describeOutput(t); !strings.HasSuffix(output, want) {
+		t.Fatalf("description = %q, want suffix %q", output, want)
+	}
+}
