@@ -76,6 +76,8 @@ type armedEvent struct {
 }
 
 func main() {
+	// Before anything is written to stdout or stderr (SPEC §10.1 step 1).
+	subscribeSIGPIPE()
 	os.Exit(run(os.Stdout, os.Stderr, os.Args[1:]))
 }
 
@@ -97,8 +99,11 @@ func runWithIO(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
 	fs.Var(&openValue, "open", "open on `EVENT`")
 	fs.Var(&closeValue, "close", "close on `EVENT`")
 	fs.Var(&eventsFDValue, "events-fd", "`N` is the Unix file descriptor or inherited Windows HANDLE for JSONL lifecycle events")
-	printHelp := func() {
-		fs.SetOutput(stdout)
+	// printHelp builds the text first and writes it once so a write failure
+	// can be classified like the other meta outputs.
+	printHelp := func() int {
+		var help strings.Builder
+		fs.SetOutput(&help)
 		fmt.Fprintf(fs.Output(), "Usage of %s:\n", fs.Name())
 		fmt.Fprintln(fs.Output(), "  sluice [--mode block|discard] [--events-fd N] --open EVENT --close EVENT open|closed")
 		fmt.Fprintln(fs.Output(), "")
@@ -121,24 +126,24 @@ func runWithIO(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
 		var defaults strings.Builder
 		fs.SetOutput(&defaults)
 		fs.PrintDefaults()
-		fmt.Fprint(stdout, strings.TrimPrefix(strings.ReplaceAll("\n"+defaults.String(), "\n  -", "\n  --"), "\n"))
-		fmt.Fprintln(stdout, "  --help\n    \tshow help (alias -h)")
 		fs.SetOutput(io.Discard)
+		help.WriteString(strings.TrimPrefix(strings.ReplaceAll("\n"+defaults.String(), "\n  -", "\n  --"), "\n"))
+		help.WriteString("  --help\n    \tshow help (alias -h)\n")
+		_, err := io.WriteString(stdout, help.String())
+		return metaOutputStatus(stderr, "help", err)
 	}
 
 	// Help must win even when parsing would stop at a state or an earlier error.
 	for _, arg := range args {
 		name, _, _ := strings.Cut(arg, "=")
 		if name == "--help" || name == "-h" || name == "-help" || name == "--h" {
-			printHelp()
-			return 0
+			return printHelp()
 		}
 	}
 	fs.Usage = func() {}
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
-			printHelp()
-			return 0
+			return printHelp()
 		}
 		fmt.Fprintf(stderr, "sluice: %s\nTry 'sluice --help' for more information.\n", longOptionDiagnostic(err.Error()))
 		return 2
@@ -165,19 +170,15 @@ func runWithIO(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
 			fmt.Fprintln(stderr, "sluice: --describe must be used alone and set to true")
 			return 2
 		}
-		if err := printDescription(stdout); err != nil {
-			fmt.Fprintf(stderr, "sluice: cannot write description: %v\n", err)
-			return 1
-		}
-		return 0
+		return metaOutputStatus(stderr, "description", printDescription(stdout))
 	}
 	if versionSpecified {
 		if !*showVersion || len(args) != 1 || len(fs.Args()) != 0 {
 			fmt.Fprintln(stderr, "sluice: --version must be used alone and set to true")
 			return 2
 		}
-		fmt.Fprintf(stdout, "sluice %s\n", currentVersion())
-		return 0
+		_, err := fmt.Fprintf(stdout, "sluice %s\n", currentVersion())
+		return metaOutputStatus(stderr, "version", err)
 	}
 
 	cfg, err := parseConfigWithEventsFD(modeValue, openValue, closeValue, eventsFDValue, fs.Args())
@@ -186,6 +187,17 @@ func runWithIO(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
 		return 2
 	}
 	return runStateMachine(stdin, stdout, stderr, cfg)
+}
+
+// metaOutputStatus maps the write result of --help, --version or --describe to
+// an exit status. A downstream disconnect is a normal end (exit 0, no
+// diagnostic; interface spec C1, SPEC D-3); any other write error exits 1.
+func metaOutputStatus(stderr io.Writer, what string, err error) int {
+	if err == nil || isDownstreamDisconnect(err) {
+		return 0
+	}
+	fmt.Fprintf(stderr, "sluice: cannot write %s: %v\n", what, err)
+	return 1
 }
 
 // Go's parser accepts either dash spelling; diagnostics use the documented one.
@@ -345,7 +357,7 @@ type gatedReader struct {
 }
 
 func newGatedReader(source io.Reader) *gatedReader {
-	return &gatedReader{source: source, changed: make(chan struct{})}
+	return &gatedReader{source: inputErrorTagger{r: source}, changed: make(chan struct{})}
 }
 
 func (r *gatedReader) setEnabled(enabled bool) {
@@ -520,6 +532,9 @@ func runStateMachineWithArmer(stdin io.Reader, stdout, stderr io.Writer, cfg con
 		select {
 		case err := <-copyResult:
 			if err != nil {
+				if isStdoutDisconnect(err) {
+					return 0
+				}
 				reportPrimaryFailure(stderr, "sluice: I/O error: %v\n", err)
 				return 1
 			}
@@ -560,4 +575,33 @@ func eventForState(cfg config, state streamState) event {
 		return cfg.close
 	}
 	return cfg.open
+}
+
+// inputError marks a failure that came from reading stdin. An EPIPE on the
+// input side is not a downstream disconnect and must stay an error (SPEC §4,
+// §9), so it is told apart from output write failures by type.
+type inputError struct{ err error }
+
+func (e *inputError) Error() string { return e.err.Error() }
+func (e *inputError) Unwrap() error { return e.err }
+
+// inputErrorTagger wraps non-EOF read errors of the input in *inputError. It
+// only forwards Read; EOF stays unwrapped so end-of-input detection is
+// unchanged.
+type inputErrorTagger struct{ r io.Reader }
+
+func (t inputErrorTagger) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if err != nil && err != io.EOF {
+		err = &inputError{err: err}
+	}
+	return n, err
+}
+
+// isStdoutDisconnect reports whether a stream failure is the downstream reader
+// going away (stdout EPIPE), which ends the run with exit 0 and no diagnostic
+// or event (SPEC §10.2; interface spec C5).
+func isStdoutDisconnect(err error) bool {
+	var inputErr *inputError
+	return isDownstreamDisconnect(err) && !errors.As(err, &inputErr)
 }

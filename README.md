@@ -118,6 +118,13 @@ writing the primary diagnostic synchronously. If the warning does not finish
 in that contention grace period, the diagnostic is omitted and sluice exits
 with code 1. The grace period does not limit the primary diagnostic write itself.
 
+If stdout's reader disconnects (a write fails with `EPIPE`), sluice exits with
+code 0 without a diagnostic or event on Unix, and with code 1 and a diagnostic
+on other platforms; the same applies to `--help`, `--version` and `--describe`
+output. A stdin read error is never treated as a downstream disconnect. Other
+write errors exit with code 1. SIGPIPE is subscribed with `signal.Notify`, so a
+closed stderr no longer terminates the process by signal.
+
 `--version` prints the version and must be used by itself, without
 normal-operation arguments.
 `--describe` prints one deterministic, machine-readable JSON description of the

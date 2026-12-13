@@ -114,6 +114,7 @@ func newDescription() description {
 				"Parse errors write to stderr, exit with code 2, and include a short --help hint without full usage.",
 				"Configuration and startup validation errors write to stderr and exit with code 2 without full usage.",
 				"Runtime I/O errors normally write synchronously to stderr and exit with code 1 without usage; if an event warning is in progress, sluice waits up to 100ms for it to finish before writing the primary diagnostic synchronously. If the warning does not finish in that contention grace period, the diagnostic is omitted and sluice exits with code 1. The grace period does not limit the primary diagnostic write itself.",
+				"If stdout's reader disconnects (a write fails with EPIPE), sluice exits with code 0 without a diagnostic or event on Unix, and with code 1 and a diagnostic on other platforms; the same applies to --help, --version and --describe output. A stdin read error is never treated as a downstream disconnect. Other write errors exit with code 1.",
 			},
 			Options: []cliOptionDescription{
 				{
