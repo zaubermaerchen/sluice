@@ -483,6 +483,9 @@ func runStateMachine(stdin io.Reader, stdout, stderr io.Writer, cfg config) int 
 func runStateMachineWithArmer(stdin io.Reader, stdout, stderr io.Writer, cfg config, arm func(event) (armedEvent, error)) int {
 	stream := newStream(stdin, stdout, cfg.mode)
 	state := cfg.initial
+	if stderr != nil {
+		stderr = &serialWriter{w: stderr}
+	}
 	var emitter *eventEmitter
 	if cfg.eventsFDSet {
 		var emitterErr error

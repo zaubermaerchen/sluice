@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -44,9 +45,34 @@ func writeDiagnostic(w io.Writer, format string, args ...any) {
 	}
 }
 
+// serialWriter makes the diagnostic writer of one run safe for the two
+// concurrent writers it has: primary diagnostics and the asynchronous one-time
+// events warning. Without it, a writer that is not safe for concurrent use
+// (a buffer, for instance) would race. Each message stays a single Write.
+//
+// The lock is taken inside Write, so writeDiagnostic acquires it in the
+// goroutine its bounded wait covers. A warning stuck on a stalled stderr then
+// holds the lock, and the primary diagnostic gives up at diagnosticWaitLimit
+// like any other blocked write instead of waiting for the lock unbounded.
+type serialWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *serialWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
+
 // neverBlocks reports whether a write to w is known to return without waiting
 // for another party. It is an allowlist: an unknown writer is assumed to block.
 func neverBlocks(w io.Writer) bool {
+	if s, ok := w.(*serialWriter); ok {
+		// The lock holder is the only other party, and it is a writer of the
+		// same wrapped writer, so the wrapper blocks only if w does.
+		w = s.w
+	}
 	switch w.(type) {
 	case *bytes.Buffer, *strings.Builder:
 		return true

@@ -228,4 +228,13 @@ func TestNeverBlocksIsAnAllowlist(t *testing.T) {
 			t.Errorf("neverBlocks(%T) = true, want false", w)
 		}
 	}
+	// serialWriter is unwrapped one level: it blocks only if its writer does.
+	if !neverBlocks(&serialWriter{w: new(bytes.Buffer)}) {
+		t.Error("neverBlocks(serialWriter over bytes.Buffer) = false, want true")
+	}
+	for _, w := range []io.Writer{writer, os.Stderr} {
+		if neverBlocks(&serialWriter{w: w}) {
+			t.Errorf("neverBlocks(serialWriter over %T) = true, want false", w)
+		}
+	}
 }
