@@ -83,6 +83,14 @@ for both flags; each occurrence observed by `sluice` then toggles the state.
 Rapid identical POSIX signals may be coalesced before they are observed, so
 each delivered signal is not guaranteed to produce a separate transition.
 
+With the same signal for both flags, coalescing can invert the state
+unintentionally. For example, from CLOSED, two toggle signals sent in quick
+succession leave the stream OPEN if they are coalesced into one, but CLOSED if
+both are observed. To avoid this, use distinct signals for `--open` and
+`--close`: repeating an open signal gives OPEN either way, however many of the
+repeats are observed. Even then, `sluice` does not guarantee that distinct
+signals arrive in the order sent or that every transition happens.
+
 ### Events
 
 The supported event forms are:

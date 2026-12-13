@@ -624,3 +624,23 @@ func TestREADMEDocumentsDeliveryProfileAndEventsFD(t *testing.T) {
 		}
 	}
 }
+
+func TestREADMEExplainsToggleCoalescing(t *testing.T) {
+	readme, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Join(strings.Fields(strings.ReplaceAll(string(readme), "`", "")), " ")
+	for _, phrase := range []string{
+		"from CLOSED, two toggle signals",
+		"leave the stream OPEN if they are coalesced into one",
+		"but CLOSED if both are observed",
+		"distinct signals for --open and --close",
+		"repeating an open signal gives OPEN either way",
+		"does not guarantee that distinct signals arrive in the order sent or that every transition happens",
+	} {
+		if !strings.Contains(text, phrase) {
+			t.Errorf("README missing %q", phrase)
+		}
+	}
+}
