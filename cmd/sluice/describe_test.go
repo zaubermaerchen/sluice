@@ -259,7 +259,7 @@ func TestRun_DescribeMetadataDescribesCurrentCLIAndRuntime(t *testing.T) {
 		t.Fatalf("decode description: %v; output = %q", err, output.String())
 	}
 
-	if document.CLISchema.Usage != "sluice [--mode block|discard] [--events-fd N] --open EVENT --close EVENT open|closed" {
+	if document.CLISchema.Usage != "sluice [--mode block|discard] [--events-fd N] [--pidfile PATH] --open EVENT --close EVENT open|closed" {
 		t.Fatalf("CLI usage = %q", document.CLISchema.Usage)
 	}
 	if !describeContainsString(document.CLISchema.Constraints, "--open and --close cannot both be zero-duration events") {
@@ -273,6 +273,7 @@ func TestRun_DescribeMetadataDescribesCurrentCLIAndRuntime(t *testing.T) {
 		"--open":      "event",
 		"--close":     "event",
 		"--events-fd": "fd",
+		"--pidfile":   "path",
 	}
 	seenOptions := make(map[string]bool, len(document.CLISchema.Options))
 	for _, option := range document.CLISchema.Options {
@@ -562,8 +563,7 @@ func describeOutput(t *testing.T) string {
 }
 
 // capabilities is the last top-level field and lists only features that work
-// on the running platform (SPEC §8). It has no pidfile key until --pidfile
-// exists.
+// on the running platform (SPEC §8).
 func TestRun_DescribeCapabilitiesIsLastTopLevelField(t *testing.T) {
 	output := describeOutput(t)
 	decoder := json.NewDecoder(strings.NewReader(output))
@@ -586,8 +586,8 @@ func TestRun_DescribeCapabilitiesIsLastTopLevelField(t *testing.T) {
 	if !describeEqualStrings(keys, want) {
 		t.Fatalf("top-level keys = %v, want %v", keys, want)
 	}
-	if strings.Contains(output, `"pidfile"`) {
-		t.Fatalf("description mentions pidfile before --pidfile exists: %q", output)
+	if got := strings.Contains(output, `"capabilities":{"pidfile":true`); got != pidfileSupported {
+		t.Fatalf("pidfile capability present = %v, want %v on this platform: %q", got, pidfileSupported, output)
 	}
 }
 
