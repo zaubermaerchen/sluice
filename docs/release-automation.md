@@ -35,9 +35,11 @@ installation checks in the tap workflow instead of copying them here.
    notes after publication. For v0.2.2, explain that block-mode EOF while
    CLOSED waits until OPEN and can wait indefinitely without a future OPEN event.
 3. Create the release tag on the intended merged commit and push it. The
-   workflow tests and vets the source, builds seven archives, verifies checksums
-   and tag provenance, and publishes the release. Binary version information
-   is set from the tag through `-X main.version`; no source version bump is needed.
+   workflow tests and vets the source, builds seven archives, verifies the tag,
+   and checks for an existing release or draft. It validates the archive names
+   and checksums, then attests all seven archives before publishing. A failed
+   attestation stops publication and the Homebrew update. The build sets the
+   version from the tag with `-X main.version`, so no source version bump is needed.
 4. Confirm all seven archives and `SHA256SUMS` are published. Verify downloaded
    archive checksums and run a binary for the host platform with `--version`.
 5. Confirm the Homebrew `prepare`, Linux and macOS `brew-test`, and `pull-request`
@@ -59,6 +61,30 @@ After the formula is merged, installation is:
 ```sh
 brew install zaubermaerchen/tap/sluice
 ```
+
+## Verify build provenance
+
+Download the assets into an empty directory. Set `tag` to the version tag and
+`commit` to the full SHA of the intended release commit. From that directory,
+run the following in Bash on Linux:
+
+```bash
+set -euo pipefail
+archives=(sluice-"$tag"-*.tar.gz sluice-"$tag"-*.zip)
+test "${#archives[@]}" -eq 7
+sha256sum --check SHA256SUMS
+for archive in "${archives[@]}"; do
+  gh attestation verify "$archive" \
+    --repo zaubermaerchen/sluice \
+    --signer-workflow zaubermaerchen/sluice/.github/workflows/release.yml \
+    --source-ref "refs/tags/$tag" --source-digest "$commit"
+done
+```
+
+For the first release with provenance, repeat the verification on a copy of
+one archive with a byte appended. Confirm that the modified file fails
+verification. The attestation covers the archives listed in `SHA256SUMS`,
+so verify the downloaded archives directly.
 
 ## Failure handling
 
