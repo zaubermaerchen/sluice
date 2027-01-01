@@ -5,6 +5,25 @@ when a `v*` tag is pushed. Stable tags matching `vX.Y.Z` also propose an update
 to `zaubermaerchen/homebrew-tap`. The tap PR requires maintainer review and merge;
 it is not merged automatically.
 
+## Immutable releases
+
+GitHub locks the tag and assets when a release is published. Releases through
+`v0.3.0` predate this setting and remain unchanged. The workflow passes all
+seven archives and `SHA256SUMS` to one `gh release create` command. GitHub CLI
+creates a draft, uploads the files, then publishes it. Leave the draft alone
+while the workflow runs. You can still edit the title and notes after publication.
+
+From a sluice checkout, set `tag` to the published version and run:
+
+```sh
+gh api "repos/{owner}/{repo}/releases/tags/$tag" \
+  --jq '{immutable, assets: [.assets[].name]}'
+gh release verify "$tag"
+```
+
+Confirm that `immutable` is true, the release attestation verifies, and the
+assets match the seven platform archives and checksum file described below.
+
 ## Shared Homebrew workflow
 
 Follow the tap's [release automation guide](https://github.com/zaubermaerchen/homebrew-tap/blob/main/docs/release-automation.md)
@@ -68,10 +87,16 @@ checksum mismatches, or installation failures must be resolved before accepting
 the formula update. App authentication failures require checking the App
 installation, variable, secret, and permissions; never print the private key.
 
-The release creation step is not an idempotent retry mechanism for an existing
-release. Do not delete or move a published tag to retrigger automation. For a
-partial failure, use the tap guide's recovery procedure and record the release
-and follow-up PR status in the release issue.
+Wait for the Release run to finish, then check the exact tag in GitHub Releases.
+A failed run may already have published the release.
+
+- If the run left an incomplete draft, discard only that draft and keep the tag.
+  For an unpublished version, resolve the failure and rerun all jobs of the
+  original tag push. This rebuilds even after the one-day artifacts expire.
+- If publication succeeded, retry only failed downstream jobs. Follow the tap
+  guide for Homebrew recovery and record the follow-up PR in the release issue.
+- To correct published assets, commit the fix and push a new version tag.
+  Identify the affected version in the new release notes.
 
 The shared guide's khsier-first rollout describes the initial deployment plan.
 The shared caller has since been exercised by the
