@@ -168,8 +168,11 @@ jobs:
       homebrew-eligible: ${{ steps.homebrew-eligibility.outputs.homebrew-eligible }}
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       GH_REPO: ${{ github.repository }}
+      VERSION: ${{ github.ref_name }}
     steps:
       - name: Download release archives
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
@@ -178,23 +181,11 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate and verify checksums
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd dist
-          mapfile -t archives < <(find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) -printf '%f\n' | LC_ALL=C sort)
-          test "${#archives[@]}" -eq 7
-          sha256sum "${archives[@]}" > SHA256SUMS
-          sha256sum --check SHA256SUMS
-
-      - name: Verify tag provenance
+      - name: Verify tag and release availability
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
           EXPECTED_SHA: ${{ github.sha }}
-          VERSION: ${{ github.ref_name }}
         run: |
           set -euo pipefail
 
@@ -258,16 +249,65 @@ jobs:
             exit 1
           fi
 
+          # The authenticated list includes drafts. Abort on an API error so
+          # only a successful check for an unused tag reaches attestation.
+          release_tags="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')"
+          if grep -Fxq -- "$VERSION" <<<"$release_tags"; then
+            printf 'release already exists for tag %s\n' "$VERSION" >&2
+            exit 1
+          fi
+
+      - name: Generate and verify checksums
+        id: checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          archives=(
+            "sluice-${VERSION}-darwin-amd64.tar.gz"
+            "sluice-${VERSION}-darwin-arm64.tar.gz"
+            "sluice-${VERSION}-linux-amd64.tar.gz"
+            "sluice-${VERSION}-linux-arm64.tar.gz"
+            "sluice-${VERSION}-linux-armv6.tar.gz"
+            "sluice-${VERSION}-windows-amd64.zip"
+            "sluice-${VERSION}-windows-arm64.zip"
+          )
+          shopt -s dotglob nullglob
+          downloaded=(*)
+          if (( ${#downloaded[@]} != ${#archives[@]} )); then
+            printf 'expected %s release archives, found %s entries\n' \
+              "${#archives[@]}" "${#downloaded[@]}" >&2
+            exit 1
+          fi
+          for archive in "${archives[@]}"; do
+            if [[ ! -f "$archive" || ! -s "$archive" || -L "$archive" ]]; then
+              printf 'expected a nonempty regular file: %s\n' "$archive" >&2
+              exit 1
+            fi
+          done
+
+          sha256sum "${archives[@]}" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          {
+            printf 'archives<<EOF\n'
+            printf '%s\n' "${archives[@]}"
+            printf 'EOF\n'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance for all seven archives
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+
       - name: Create GitHub release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ github.ref_name }}
+          RELEASE_ARCHIVES: ${{ steps.checksums.outputs.archives }}
         run: |
           set -euo pipefail
           cd dist
-          mapfile -t archives < <(find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) -printf '%f\n' | LC_ALL=C sort)
-          test "${#archives[@]}" -eq 7
+          mapfile -t archives <<<"$RELEASE_ARCHIVES"
           gh release create "$VERSION" \
             --verify-tag \
             --title "$VERSION" \
@@ -277,8 +317,6 @@ jobs:
       - name: Classify Homebrew release
         id: homebrew-eligibility
         shell: bash
-        env:
-          VERSION: ${{ github.ref_name }}
         run: |
           if [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo 'homebrew-eligible=true' >> "$GITHUB_OUTPUT"

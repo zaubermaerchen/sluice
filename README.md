@@ -37,6 +37,23 @@ This writes a `sluice` binary in the current directory. Tagged releases also
 provide platform archives containing the binary, `LICENSE`, and this
 `README.md`.
 
+### Verify release archives
+
+For [releases](https://github.com/zaubermaerchen/sluice/releases) built with
+provenance enabled, use the GitHub CLI to verify the downloaded archive before
+extracting it. Set `tag` to the expected release tag (including `v`) and
+`archive` to the local file path.
+
+```sh
+gh attestation verify "$archive" \
+  --repo zaubermaerchen/sluice \
+  --signer-workflow zaubermaerchen/sluice/.github/workflows/release.yml \
+  --source-ref "refs/tags/$tag"
+```
+
+If you know the expected full commit SHA, add `--source-digest "$commit"`.
+Releases through `v0.3.0` have no build provenance.
+
 ## Usage
 
 ```text
